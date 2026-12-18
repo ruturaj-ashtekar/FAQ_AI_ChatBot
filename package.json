@@ -1,0 +1,20 @@
+{
+  "name": "faq-ai-chatbot",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently --kill-others-on-fail --names \"ollama,python,vite\" \"sh -c 'curl -fsS http://127.0.0.1:11434/api/version >/dev/null || exec ollama serve'\" \"python3 main.py\" \"vite\"",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^5.1.1",
+    "concurrently": "^10.1.0",
+    "vite": "^7.2.4"
+  }
+}
