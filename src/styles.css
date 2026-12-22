@@ -50,6 +50,74 @@ input {
   overflow: hidden;
 }
 
+.login-card {
+  width: min(440px, 100%);
+  padding: 42px;
+  text-align: center;
+  background: rgba(17, 23, 38, 0.97);
+  border: 1px solid var(--royal-blue-border);
+  border-radius: 24px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
+}
+
+.login-card h1 {
+  margin: 18px 0 8px;
+}
+
+.login-card p {
+  margin: 0 0 24px;
+  color: var(--royal-blue-muted);
+}
+
+.login-icon {
+  width: 58px;
+  height: 58px;
+  display: grid;
+  place-items: center;
+  margin: 0 auto;
+  border-radius: 18px;
+  color: white;
+  background: var(--royal-blue-dark);
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.google-login-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 13px 18px;
+  border: 1px solid var(--royal-blue-border);
+  border-radius: 12px;
+  color: #e9eefb;
+  background: #0e1422;
+  text-decoration: none;
+  font-weight: 700;
+}
+
+.google-login-button:hover {
+  background: #263251;
+}
+
+.google-letter {
+  color: #4285f4;
+  font-size: 1.2rem;
+  font-weight: 800;
+}
+
+.auth-error {
+  padding: 11px 13px;
+  border-radius: 10px;
+  color: #ffb4b7 !important;
+  background: #3b2028;
+}
+
+.auth-loading {
+  color: var(--royal-blue-muted);
+}
+
 header {
   display: flex;
   align-items: center;
@@ -77,6 +145,28 @@ header p {
   font-size: 0.92rem;
 }
 
+.header-copy {
+  flex: 1;
+}
+
+.user-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  color: var(--royal-blue-muted);
+  font-size: 0.82rem;
+}
+
+.user-actions a {
+  color: #e9eefb;
+  text-decoration: none;
+  font-weight: 700;
+}
+
+.user-actions a:hover {
+  color: var(--royal-blue);
+}
+
 .messages {
   flex: 1;
   min-height: 0;
@@ -99,18 +189,23 @@ header p {
 }
 
 .starter-questions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  margin: 0 28px 12px;
 }
 
 .starter-questions button {
-  padding: 12px 14px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 7px 11px;
   border: 1px solid var(--royal-blue-border);
-  color: var(--royal-blue-deep);
+  color: #ffffff;
   background: var(--royal-blue-soft);
   text-align: left;
-  line-height: 1.35;
+  font-size: 0.84rem;
+  line-height: 1.2;
 }
 
 .starter-questions button:hover:not(:disabled) {
@@ -237,11 +332,25 @@ button:disabled {
     padding-right: 20px;
   }
 
+  .login-card {
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .user-actions span {
+    display: none;
+  }
+
   .input-row {
     flex-direction: column;
   }
 
   .starter-questions {
-    grid-template-columns: 1fr;
+    margin-left: 20px;
+    margin-right: 20px;
   }
 }

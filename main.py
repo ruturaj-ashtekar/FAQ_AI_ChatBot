@@ -1,10 +1,26 @@
+import os
 import re
+import secrets
+from pathlib import Path
 from threading import Lock
 
 import ollama
-from flask import Flask, jsonify, request, send_from_directory
+from authlib.integrations.flask_client import OAuth
+from authlib.integrations.base_client.errors import OAuthError
+from authlib.oauth2.rfc6749.errors import OAuth2Error
+from dotenv import load_dotenv
+from flask import Flask, jsonify, redirect, request, send_from_directory, session, url_for
+
+load_dotenv(Path(__file__).with_name(".env"), override=True)
 
 app = Flask(__name__, static_folder="dist", static_url_path="")
+app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("FLASK_ENV") == "production",
+    PERMANENT_SESSION_LIFETIME=86400,
+)
 
 OLLAMA_MODEL = "qwen3.5"
 MAX_HISTORY_MESSAGES = 20
@@ -16,6 +32,37 @@ CONVERSATION_END_PATTERN = re.compile(
     r"end (?:this|our conversation)(?: conversation)?))\b",
     flags=re.IGNORECASE,
 )
+
+oauth = OAuth(app)
+google = oauth.register(
+    "google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url=(
+        "https://accounts.google.com/.well-known/openid-configuration"
+    ),
+    client_kwargs={"scope": "openid email profile"},
+)
+
+
+def require_google_configuration():
+    if not os.getenv("GOOGLE_CLIENT_ID") or not os.getenv("GOOGLE_CLIENT_SECRET"):
+        return jsonify(
+            {
+                "error": (
+                    "Google OAuth is not configured. Set GOOGLE_CLIENT_ID "
+                    "and GOOGLE_CLIENT_SECRET."
+                )
+            }
+        ), 503
+    return None
+
+
+def require_login():
+    user = session.get("user")
+    if not user or not user.get("sub"):
+        return jsonify({"error": "Authentication required."}), 401
+    return None
 
 
 def clean_answer(text):
@@ -54,26 +101,20 @@ def build_prompt(question, history):
 
 @app.post("/api/chat")
 def chat():
+    login_error = require_login()
+    if login_error:
+        return login_error
+
     data = request.get_json(silent=True)
     question = data.get("question", "").strip() if data else ""
-    session_id = data.get("session_id") if data else None
+    user_id = session["user"]["sub"]
 
     if not question:
         return jsonify({"error": "Question is required."}), 400
 
-    if session_id is not None and (
-        not isinstance(session_id, str)
-        or not session_id.strip()
-        or len(session_id) > 128
-    ):
-        return jsonify({"error": "A valid session_id is required."}), 400
-
-    session_id = session_id.strip() if session_id else None
-
     if CONVERSATION_END_PATTERN.search(question):
-        if session_id:
-            with CONVERSATIONS_LOCK:
-                CONVERSATIONS.pop(session_id, None)
+        with CONVERSATIONS_LOCK:
+            CONVERSATIONS.pop(user_id, None)
 
         normalized_question = question.lower()
         ending = (
@@ -89,7 +130,7 @@ def chat():
         return jsonify({"answer": answer})
 
     with CONVERSATIONS_LOCK:
-        history = list(CONVERSATIONS.get(session_id, []))
+        history = list(CONVERSATIONS.get(user_id, []))
 
     result = ollama.generate(
         model=OLLAMA_MODEL,
@@ -99,18 +140,74 @@ def chat():
     )
     answer = clean_answer(result.response)
 
-    if session_id:
-        with CONVERSATIONS_LOCK:
-            conversation = CONVERSATIONS.setdefault(session_id, [])
-            conversation.extend(
-                [
-                    {"role": "user", "content": question},
-                    {"role": "assistant", "content": answer},
-                ]
-            )
-            del conversation[:-MAX_HISTORY_MESSAGES]
+    with CONVERSATIONS_LOCK:
+        conversation = CONVERSATIONS.setdefault(user_id, [])
+        conversation.extend(
+            [
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": answer},
+            ]
+        )
+        del conversation[:-MAX_HISTORY_MESSAGES]
 
     return jsonify({"answer": answer})
+
+
+@app.get("/api/auth/login")
+def oauth_login():
+    configuration_error = require_google_configuration()
+    if configuration_error:
+        return configuration_error
+
+    nonce = secrets.token_urlsafe(32)
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI") or url_for(
+        "oauth_callback",
+        _external=True,
+    )
+    return google.authorize_redirect(redirect_uri, nonce=nonce)
+
+
+@app.get("/api/auth/callback")
+def oauth_callback():
+    configuration_error = require_google_configuration()
+    if configuration_error:
+        return configuration_error
+
+    try:
+        token = google.authorize_access_token()
+    except (OAuthError, OAuth2Error):
+        return redirect("/?auth_error=oauth_failed")
+
+    user_info = token.get("userinfo")
+    if not user_info or not user_info.get("sub") or not user_info.get("email"):
+        return redirect("/?auth_error=profile_unavailable")
+
+    if user_info.get("email_verified") is False:
+        return redirect("/?auth_error=email_not_verified")
+
+    session.clear()
+    session.permanent = True
+    session["user"] = {
+        "sub": user_info["sub"],
+        "name": user_info.get("name", ""),
+        "email": user_info["email"],
+        "picture": user_info.get("picture", ""),
+    }
+    return redirect("/")
+
+
+@app.get("/api/me")
+def get_user_info():
+    user = session.get("user")
+    if not user or not user.get("sub"):
+        return jsonify({"authenticated": False}), 401
+    return jsonify({"authenticated": True, "user": user})
+
+
+@app.get("/api/auth/logout")
+def oauth_logout():
+    session.clear()
+    return redirect("/")
 
 
 @app.route("/")
@@ -124,4 +221,4 @@ def static_files(path):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001, debug=False)
+    app.run(host="0.0.0.0", port=8000, debug=False)
