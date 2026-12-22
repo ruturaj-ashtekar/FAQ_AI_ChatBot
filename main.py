@@ -1,10 +1,13 @@
 import os
 import re
 import secrets
+from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
 import ollama
+import pymysql
 from authlib.integrations.flask_client import OAuth
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.oauth2.rfc6749.errors import OAuth2Error
@@ -15,11 +18,15 @@ load_dotenv(Path(__file__).with_name(".env"), override=True)
 
 app = Flask(__name__, static_folder="dist", static_url_path="")
 app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+SESSION_LIFETIME_DAYS = int(os.getenv("SESSION_LIFETIME_DAYS", "1"))
+if SESSION_LIFETIME_DAYS <= 0:
+    raise ValueError("SESSION_LIFETIME_DAYS must be greater than zero.")
+
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.getenv("FLASK_ENV") == "production",
-    PERMANENT_SESSION_LIFETIME=86400,
+    PERMANENT_SESSION_LIFETIME=timedelta(days=SESSION_LIFETIME_DAYS),
 )
 
 OLLAMA_MODEL = "qwen3.5"
@@ -45,6 +52,131 @@ google = oauth.register(
 )
 
 
+def get_database_connection():
+    return pymysql.connect(
+        host=os.getenv("MYSQL_HOST", "localhost"),
+        port=int(os.getenv("MYSQL_PORT", "3306")),
+        user=os.getenv("MYSQL_USER", "root"),
+        password=os.getenv("MYSQL_PASSWORD", ""),
+        database=os.getenv("MYSQL_DATABASE", "faq_bot"),
+        charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=True,
+    )
+
+
+def hash_session_token(token):
+    return sha256(token.encode("utf-8")).hexdigest()
+
+
+def save_google_login(user_info):
+    connection = get_database_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO users (
+                    oauth_provider, oauth_subject, email, full_name, last_login_at
+                )
+                VALUES ('google', %s, %s, %s, NOW())
+                ON DUPLICATE KEY UPDATE
+                    email = VALUES(email),
+                    full_name = VALUES(full_name),
+                    last_login_at = IF(is_active, NOW(), last_login_at)
+                """,
+                (
+                    user_info["sub"],
+                    user_info["email"],
+                    user_info.get("name") or user_info["email"],
+                ),
+            )
+            cursor.execute(
+                """
+                SELECT id, oauth_subject, email, full_name, is_active
+                FROM users
+                WHERE oauth_provider = 'google' AND oauth_subject = %s
+                """,
+                (user_info["sub"],),
+            )
+            user = cursor.fetchone()
+
+            if not user or not user["is_active"]:
+                raise ValueError("This account is inactive.")
+
+            token = secrets.token_urlsafe(32)
+            cursor.execute(
+                """
+                INSERT INTO sessions (
+                    user_id, token_hash, ip_address, user_agent, expires_at
+                )
+                VALUES (
+                    %s, %s, %s, %s,
+                    DATE_ADD(NOW(), INTERVAL %s DAY)
+                )
+                """,
+                (
+                    user["id"],
+                    hash_session_token(token),
+                    request.remote_addr,
+                    request.user_agent.string[:255],
+                    SESSION_LIFETIME_DAYS,
+                ),
+            )
+            return token, {
+                "sub": user["oauth_subject"],
+                "name": user["full_name"],
+                "email": user["email"],
+            }
+    finally:
+        connection.close()
+
+
+def get_user_for_session_token(token):
+    if not token:
+        return None
+
+    connection = get_database_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    u.oauth_subject AS sub,
+                    u.full_name AS name,
+                    u.email
+                FROM sessions AS s
+                JOIN users AS u ON u.id = s.user_id
+                WHERE s.token_hash = %s
+                  AND s.revoked_at IS NULL
+                  AND s.expires_at > NOW()
+                  AND u.is_active = TRUE
+                """,
+                (hash_session_token(token),),
+            )
+            return cursor.fetchone()
+    finally:
+        connection.close()
+
+
+def revoke_session_token(token):
+    if not token:
+        return
+
+    connection = get_database_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE sessions
+                SET revoked_at = NOW()
+                WHERE token_hash = %s AND revoked_at IS NULL
+                """,
+                (hash_session_token(token),),
+            )
+    finally:
+        connection.close()
+
+
 def require_google_configuration():
     if not os.getenv("GOOGLE_CLIENT_ID") or not os.getenv("GOOGLE_CLIENT_SECRET"):
         return jsonify(
@@ -59,10 +191,17 @@ def require_google_configuration():
 
 
 def require_login():
-    user = session.get("user")
-    if not user or not user.get("sub"):
-        return jsonify({"error": "Authentication required."}), 401
-    return None
+    try:
+        user = get_user_for_session_token(session.get("session_token"))
+    except pymysql.MySQLError:
+        return None, (
+            jsonify({"error": "Authentication database unavailable."}),
+            503,
+        )
+
+    if not user:
+        return None, (jsonify({"error": "Authentication required."}), 401)
+    return user, None
 
 
 def clean_answer(text):
@@ -101,13 +240,13 @@ def build_prompt(question, history):
 
 @app.post("/api/chat")
 def chat():
-    login_error = require_login()
+    user, login_error = require_login()
     if login_error:
         return login_error
 
     data = request.get_json(silent=True)
     question = data.get("question", "").strip() if data else ""
-    user_id = session["user"]["sub"]
+    user_id = user["sub"]
 
     if not question:
         return jsonify({"error": "Question is required."}), 400
@@ -185,27 +324,34 @@ def oauth_callback():
     if user_info.get("email_verified") is False:
         return redirect("/?auth_error=email_not_verified")
 
+    try:
+        session_token, _ = save_google_login(user_info)
+    except pymysql.MySQLError:
+        return redirect("/?auth_error=database_unavailable")
+    except ValueError:
+        return redirect("/?auth_error=account_inactive")
+
     session.clear()
     session.permanent = True
-    session["user"] = {
-        "sub": user_info["sub"],
-        "name": user_info.get("name", ""),
-        "email": user_info["email"],
-        "picture": user_info.get("picture", ""),
-    }
+    session["session_token"] = session_token
     return redirect("/")
 
 
 @app.get("/api/me")
 def get_user_info():
-    user = session.get("user")
-    if not user or not user.get("sub"):
-        return jsonify({"authenticated": False}), 401
+    user, login_error = require_login()
+    if login_error:
+        return login_error
     return jsonify({"authenticated": True, "user": user})
 
 
 @app.get("/api/auth/logout")
 def oauth_logout():
+    try:
+        revoke_session_token(session.get("session_token"))
+    except pymysql.MySQLError:
+        return redirect("/?auth_error=logout_failed")
+
     session.clear()
     return redirect("/")
 

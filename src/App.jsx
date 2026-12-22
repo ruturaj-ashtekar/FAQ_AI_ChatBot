@@ -61,6 +61,12 @@ function App() {
         "Google did not provide the profile information required to sign in.",
       email_not_verified:
         "Please verify your Google email address before signing in.",
+      database_unavailable:
+        "The login database is unavailable. Please try again later.",
+      account_inactive:
+        "This account is inactive. Contact an administrator.",
+      logout_failed:
+        "Unable to log out securely. Please try again.",
     };
 
     if (oauthError) {
